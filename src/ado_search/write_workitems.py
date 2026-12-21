@@ -7,11 +7,13 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import click
 
 from ado_search.auth import (
-    OP_ADD_COMMENT, OP_ADD_LINK, OP_CREATE, OP_EDIT_COMMENT, OP_IDENTITY_LOOKUP, OP_SHOW, OP_UPDATE,
+    OP_ADD_COMMENT, OP_ADD_LINK, OP_CONNECTION_DATA, OP_CREATE, OP_EDIT_COMMENT, OP_FIELD_DEF,
+    OP_GET_FIELDS, OP_IDENTITY_LOOKUP, OP_SHOW, OP_UPDATE,
 )
 from ado_search.runner import run_operation
 from ado_search.sync_common import finalize_jsonl
@@ -146,9 +148,15 @@ async def create_work_item(
     title: str,
     field_values: dict[str, Any],
     parent: int | None = None,
+    resolve_mentions_flag: bool = True,
+    strict_mentions: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Create a work item in ADO and merge into local JSONL store.
+
+    ``#ID`` in an HTML field becomes a work item mention plus a Related link,
+    as in the web UI; with ``strict_mentions`` a ``#ID`` that names no work
+    item aborts before anything is created.
 
     Returns the normalized JSONL record for the new item.
     """
@@ -160,6 +168,13 @@ async def create_work_item(
         if parent:
             click.echo(f"  Parent: #{parent}")
         return {}
+
+    mentioned: list[int] = []
+    if resolve_mentions_flag:
+        field_values, mentioned = await _resolve_field_work_item_mentions(
+            field_values, org=org, auth_method=auth_method, pat=pat,
+            strict_mentions=strict_mentions, not_done="Work item not created",
+        )
 
     # Build the full field set (title is always included)
     all_fields = {FIELD_MAP["title"]: title, **field_values}
@@ -207,6 +222,10 @@ async def create_work_item(
             link_type="parent",
         )
 
+    if item_id:
+        await link_mentioned_work_items(item_id, mentioned, org=org, project=project,
+                                        auth_method=auth_method, pat=pat)
+
     return await _check_and_refetch(result, "creating work item", item_id,
                                     org=org, project=project, auth_method=auth_method,
                                     pat=pat, data_dir=data_dir)
@@ -221,9 +240,13 @@ async def update_work_item(
     data_dir: Path,
     work_item_id: int,
     field_values: dict[str, Any],
+    resolve_mentions_flag: bool = True,
+    strict_mentions: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Update a work item in ADO and refresh local JSONL store.
+
+    ``#ID`` mentions in HTML fields resolve and link as in :func:`create_work_item`.
 
     Returns the normalized JSONL record for the updated item.
     """
@@ -232,6 +255,13 @@ async def update_work_item(
         for k, v in field_values.items():
             click.echo(f"  {k} = {v}")
         return {}
+
+    mentioned: list[int] = []
+    if resolve_mentions_flag:
+        field_values, mentioned = await _resolve_field_work_item_mentions(
+            field_values, org=org, auth_method=auth_method, pat=pat,
+            strict_mentions=strict_mentions, not_done="Work item not updated",
+        )
 
     # For az-cli, split title out (it has its own --title flag)
     field_values = dict(field_values)  # don't mutate caller's dict
@@ -259,6 +289,10 @@ async def update_work_item(
             body=body,
             content_type="application/json-patch+json",
         )
+
+    if result.returncode == 0:
+        await link_mentioned_work_items(work_item_id, mentioned, org=org, project=project,
+                                        auth_method=auth_method, pat=pat)
 
     return await _check_and_refetch(result, f"updating work item #{work_item_id}",
                                     work_item_id, org=org, project=project,
@@ -462,6 +496,242 @@ async def resolve_mentions(
     return res.text
 
 
+# -- #ID work item mentions --
+# The web UI turns "#123" into a version:1.0 mention anchor and adds a Related
+# link whose comment reads "{name} mentioned work item #123 in #{host}".
+# "&#35;" (or any "&#...;" entity) is never a mention.
+_WI_MENTION_RE = re.compile(r"(?<![\w&#/])#(\d{1,10})(?!\w)")
+_RELATED = LINK_TYPE_MAP["related"]
+# Fields whose type is known without asking ADO.
+_HTML_FIELDS = frozenset({
+    "System.Description",
+    "System.History",
+    "Microsoft.VSTS.Common.AcceptanceCriteria",
+    "Microsoft.VSTS.TCM.ReproSteps",
+    "Microsoft.VSTS.TCM.SystemInfo",
+})
+_PLAIN_FIELDS = frozenset(set(FIELD_MAP.values()) - _HTML_FIELDS)
+
+
+@dataclass
+class WorkItemMentionResolution:
+    text: str
+    linked: list[int] = field(default_factory=list)  # work items the text now mentions
+    unresolved: list[int] = field(default_factory=list)  # #IDs that name no readable work item
+
+
+def _find_work_item_mentions(text: str) -> list[tuple[int, int, int]]:
+    """``(start, end, id)`` of each ``#ID`` outside HTML tags, anchors, and code blocks."""
+    protected = [m.span() for m in _MENTION_PROTECTED_RE.finditer(text)]
+    return [
+        (m.start(), m.end(), int(m.group(1)))
+        for m in _WI_MENTION_RE.finditer(text)
+        if not any(a <= m.start() < b for a, b in protected)
+    ]
+
+
+def _work_item_mention_html(org: str, project: str, item_id: int) -> str:
+    href = f"{org.rstrip('/')}/{quote(project, safe='')}/_workitems/edit/{item_id}/"
+    return f'<a href="{href}" data-vss-mention="version:1.0">#{item_id}</a>'
+
+
+async def _work_item_project(item_id: int, *, org: str, auth_method: str, pat: str) -> str | None:
+    """The team project of work item ``item_id``, or None when it cannot be read."""
+    result = await run_operation(
+        auth_method, OP_GET_FIELDS, org=org, project="", pat=pat, work_item_id=item_id,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        return (result.parse_json().get("fields") or {}).get("System.TeamProject") or None
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        return None
+
+
+async def resolve_work_item_mentions(
+    text: str, *, org: str, auth_method: str, pat: str,
+) -> WorkItemMentionResolution:
+    """Replace ``#ID`` with ADO work item mention HTML, as the web UI does.
+
+    Each ID is read from ADO first; one that does not exist (or cannot be
+    read) is left as text and listed in ``unresolved``.
+    """
+    found = _find_work_item_mentions(text)
+    res = WorkItemMentionResolution(text=text)
+    if not found:
+        return res
+    ids = list(dict.fromkeys(i for _, _, i in found))
+    projects = await asyncio.gather(*(
+        _work_item_project(i, org=org, auth_method=auth_method, pat=pat) for i in ids
+    ))
+    known = {i: p for i, p in zip(ids, projects) if p}
+    for start, end, item_id in reversed(found):
+        if item_id in known:
+            text = text[:start] + _work_item_mention_html(org, known[item_id], item_id) + text[end:]
+    res.text = text
+    res.linked = [i for i in ids if i in known]
+    res.unresolved = [i for i in ids if i not in known]
+    return res
+
+
+def _id_list(ids: list[int]) -> str:
+    return ", ".join(f"#{i}" for i in ids)
+
+
+def _report_work_item_mentions(res: WorkItemMentionResolution) -> None:
+    for item_id in res.unresolved:
+        click.echo(f"Warning: Could not find work item #{item_id} -- left as plain text", err=True)
+
+
+def _raise_unresolved_work_items(unresolved: list[int], *, not_done: str) -> None:
+    raise click.ClickException(
+        f"{not_done}: no work item {_id_list(unresolved)} could be read; fix the number, "
+        "write &#35; for a literal #, or pass --no-mentions."
+    )
+
+
+async def _is_html_field(ref: str, *, org: str, auth_method: str, pat: str) -> bool:
+    if ref in _HTML_FIELDS:
+        return True
+    if ref in _PLAIN_FIELDS:
+        return False
+    url = f"{org.rstrip('/')}/_apis/wit/fields/{quote(ref, safe='')}?api-version=7.1"
+    result = await run_operation(auth_method, OP_FIELD_DEF, org=org, project="", pat=pat, url=url)
+    if result.returncode != 0:
+        return False
+    try:
+        return str(result.parse_json().get("type") or "").casefold() == "html"
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        return False
+
+
+async def _resolve_field_work_item_mentions(
+    field_values: dict[str, Any], *, org: str, auth_method: str, pat: str,
+    strict_mentions: bool, not_done: str,
+) -> tuple[dict[str, Any], list[int]]:
+    """Resolve ``#ID`` mentions in the HTML fields of ``field_values``.
+
+    Returns the new field values and the work items they mention.
+    """
+    out = dict(field_values)
+    linked: list[int] = []
+    unresolved: list[int] = []
+    for ref, value in field_values.items():
+        if not isinstance(value, str) or not _find_work_item_mentions(value):
+            continue
+        if not await _is_html_field(ref, org=org, auth_method=auth_method, pat=pat):
+            continue
+        res = await resolve_work_item_mentions(value, org=org, auth_method=auth_method, pat=pat)
+        out[ref] = res.text
+        linked += [i for i in res.linked if i not in linked]
+        unresolved += [i for i in res.unresolved if i not in unresolved]
+    _report_work_item_mentions(WorkItemMentionResolution(text="", unresolved=unresolved))
+    if strict_mentions and unresolved:
+        _raise_unresolved_work_items(unresolved, not_done=not_done)
+    return out, linked
+
+
+async def _related_link_ids(
+    item_id: int, *, org: str, project: str, auth_method: str, pat: str,
+) -> set[int] | None:
+    """IDs of the work items ``item_id`` has a Related link to, or None when unreadable."""
+    result = await run_operation(
+        auth_method, OP_SHOW, org=org, project=project, pat=pat, work_item_id=item_id,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        relations = result.parse_json().get("relations") or []
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        return None
+    ids: set[int] = set()
+    for rel in relations:
+        if rel.get("rel") != _RELATED:
+            continue
+        tail = (rel.get("url") or "").rstrip("/").rsplit("/", 1)[-1]
+        if tail.isdigit():
+            ids.add(int(tail))
+    return ids
+
+
+async def _my_display_name(*, org: str, auth_method: str, pat: str) -> str:
+    from ado_search.mentions import identity_from_connection_data
+
+    result = await run_operation(auth_method, OP_CONNECTION_DATA, org=org, project="", pat=pat)
+    if result.returncode != 0:
+        return ""
+    try:
+        return identity_from_connection_data(result.parse_json()).display_name
+    except (json.JSONDecodeError, ValueError, AttributeError, click.ClickException):
+        return ""
+
+
+def mention_link_comment(name: str, target_id: int, host_id: int) -> str:
+    """The comment ADO's web UI puts on a link it adds for a #mention."""
+    who = f"{name} mentioned" if name else "Mentioned"
+    return f"{who} work item #{target_id} in #{host_id}"
+
+
+async def link_mentioned_work_items(
+    host_id: int, targets: list[int], *,
+    org: str, project: str, auth_method: str, pat: str,
+) -> list[int]:
+    """Add a Related link from ``host_id`` to each mentioned work item it lacks one to.
+
+    Matches the web UI: one Related link per mentioned item, none to itself,
+    commented "{you} mentioned work item #T in #H". Returns the IDs linked now.
+    A failure is reported on stderr and never undoes the write that mentioned them.
+    """
+    targets = [t for t in dict.fromkeys(targets) if t != host_id]
+    if not targets:
+        return []
+    existing = await _related_link_ids(
+        host_id, org=org, project=project, auth_method=auth_method, pat=pat,
+    )
+    if existing is None:
+        click.echo(
+            f"Warning: could not read the links on #{host_id}; not linked: {_id_list(targets)}",
+            err=True,
+        )
+        return []
+    missing = [t for t in targets if t not in existing]
+    if not missing:
+        return []
+    name = await _my_display_name(org=org, auth_method=auth_method, pat=pat)
+    patch = [
+        {
+            "op": "add",
+            "path": "/relations/-",
+            "value": {
+                "rel": _RELATED,
+                "url": f"{org.rstrip('/')}/_apis/wit/workItems/{t}",
+                "attributes": {"comment": mention_link_comment(name, t, host_id)},
+            },
+        }
+        for t in missing
+    ]
+    result = await run_operation(
+        auth_method, OP_ADD_LINK,
+        org=org, project=project, pat=pat,
+        work_item_id=host_id,
+        body=json.dumps(patch),
+        content_type="application/json-patch+json",
+    )
+    if result.returncode != 0:
+        now = await _related_link_ids(
+            host_id, org=org, project=project, auth_method=auth_method, pat=pat,
+        )
+        failed = [t for t in missing if now is None or t not in now]
+        if failed:
+            click.echo(
+                f"Warning: could not link #{host_id} to {_id_list(failed)}: {result.stderr.strip()}",
+                err=True,
+            )
+        return []
+    click.echo(f"Linked (Related): {_id_list(missing)}", err=True)
+    return missing
+
+
 async def add_comment(
     *,
     org: str,
@@ -477,8 +747,10 @@ async def add_comment(
 ) -> dict:
     """Post a comment on an ADO work item and refresh local JSONL store.
 
-    With ``strict_mentions``, an unresolved or ambiguous @mention aborts
-    before anything is posted.
+    ``#ID`` becomes a work item mention plus a Related link to that item, as
+    in the web UI. With ``strict_mentions``, an unresolved or ambiguous
+    @mention, or a ``#ID`` that names no work item, aborts before anything is
+    posted.
 
     Returns the normalized JSONL record for the work item.
     """
@@ -486,8 +758,9 @@ async def add_comment(
         click.echo(f"Would add comment to work item #{work_item_id}:\n{_preview(text)}")
         return {}
 
+    mentioned: list[int] = []
     if resolve_mentions_flag:
-        text = await _resolve_comment_mentions(
+        text, mentioned = await _resolve_comment_mentions(
             text, org=org, auth_method=auth_method, pat=pat,
             strict_mentions=strict_mentions, not_done="Comment not posted",
         )
@@ -501,6 +774,9 @@ async def add_comment(
         body=body,
         content_type="application/json",
     )
+    if result.returncode == 0:
+        await link_mentioned_work_items(work_item_id, mentioned, org=org, project=project,
+                                        auth_method=auth_method, pat=pat)
 
     return await _check_and_refetch(result, f"adding comment to #{work_item_id}",
                                     work_item_id, org=org, project=project,
@@ -523,8 +799,9 @@ async def edit_comment(
 ) -> dict:
     """Replace the text of a work item comment and refresh local JSONL store.
 
-    @mentions resolve as in :func:`add_comment`; with ``strict_mentions``, an
-    unresolved or ambiguous one aborts before anything is changed.
+    @mentions and ``#ID`` mentions resolve as in :func:`add_comment`; with
+    ``strict_mentions``, an unresolved or ambiguous one aborts before anything
+    is changed.
 
     Returns the normalized JSONL record for the work item.
     """
@@ -532,8 +809,9 @@ async def edit_comment(
         click.echo(f"Would edit comment {comment_id} on work item #{work_item_id}:\n{_preview(text)}")
         return {}
 
+    mentioned: list[int] = []
     if resolve_mentions_flag:
-        text = await _resolve_comment_mentions(
+        text, mentioned = await _resolve_comment_mentions(
             text, org=org, auth_method=auth_method, pat=pat,
             strict_mentions=strict_mentions, not_done="Comment not edited",
         )
@@ -548,6 +826,9 @@ async def edit_comment(
         body=body,
         content_type="application/json",
     )
+    if result.returncode == 0:
+        await link_mentioned_work_items(work_item_id, mentioned, org=org, project=project,
+                                        auth_method=auth_method, pat=pat)
 
     return await _check_and_refetch(result, f"editing comment {comment_id} on #{work_item_id}",
                                     work_item_id, org=org, project=project,
@@ -561,16 +842,24 @@ def _preview(text: str) -> str:
 async def _resolve_comment_mentions(
     text: str, *, org: str, auth_method: str, pat: str,
     strict_mentions: bool, not_done: str,
-) -> str:
-    """Resolve @mentions in comment text, raising under ``strict_mentions`` on any failure."""
+) -> tuple[str, list[int]]:
+    """Resolve @mentions and #ID mentions in comment text.
+
+    Returns the new text and the work items it mentions. Raises under
+    ``strict_mentions`` on any unresolved or ambiguous mention.
+    """
     res = await resolve_mention_html(text, org=org, auth_method=auth_method, pat=pat)
     _report_mentions(res)
+    wi = await resolve_work_item_mentions(res.text, org=org, auth_method=auth_method, pat=pat)
+    _report_work_item_mentions(wi)
     if strict_mentions and (res.unresolved or res.ambiguous):
         raise click.ClickException(
             f"{not_done}: fix the @mentions above (use the full display "
             "name or email), write &#64; for a literal @, or pass --no-mentions."
         )
-    return res.text
+    if strict_mentions and wi.unresolved:
+        _raise_unresolved_work_items(wi.unresolved, not_done=not_done)
+    return wi.text, wi.linked
 
 
 async def add_link(

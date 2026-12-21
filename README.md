@@ -171,11 +171,16 @@ ado-search update 12345 --description "@@mention is not a file reference"
 
 # Replace the text of a comment (ids come from list-comments)
 ado-search edit-comment 12345 5335866 "@@Jane Doe, retest with build 2" --strict-mentions
+
+# #ID mentions a work item and adds a Related link to it, as in the web UI
+ado-search add-comment 12345 "Blocked on #67890" --strict-mentions
 ```
 
 `edit-comment` takes the same text forms and options as `add-comment` and replaces the whole comment.
 
 `@Display Name` and `@email` patterns in comment text are resolved via the ADO Identity Picker API and replaced with mention HTML so the mentioned user receives a notification. A mention takes the longest run of up to five words that names exactly one person by whole words, so `@Jane Doe (CTR), please` tags Jane Doe and keeps `, please`, and `@Jan` never tags `Janet`. A first name shared by several people is reported as ambiguous and left as text. Existing mention anchors, `<code>`, and `<pre>` are left alone; write `&#64;` for a literal `@` in the comment. Resolved, unresolved, and ambiguous mentions are reported on stderr.
+
+`#ID` works as it does in the web UI. In comment text (`add-comment`, `edit-comment`) and in HTML fields (`create`, `update`: description, acceptance criteria, and any `--field` whose ADO field type is HTML), each `#ID` that names a readable work item becomes a work item mention anchor (`data-vss-mention="version:1.0"`). After the write succeeds, the item gets a `Related` link to each mentioned item it is not already related to, commented `{you} mentioned work item #ID in #HOST`; an item never links to itself. A `#ID` that names no work item stays text with a warning, and `--strict-mentions` aborts before anything is written. Existing anchors, `<code>`, `<pre>`, and HTML entities such as `&#35;` are left alone: write `&#35;` for a literal `#`. `--no-mentions` turns both kinds of mention off. A link that cannot be added is reported on stderr and does not undo the write. Titles and other plain fields are never touched.
 
 After create/update/add-comment/edit-comment/add-link, the item is automatically re-fetched and merged into the local JSONL store so it appears in search immediately.
 

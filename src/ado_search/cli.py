@@ -562,10 +562,19 @@ def fetch(ids: tuple[int, ...], data_dir: str | None, dry_run: bool,
 @click.option("--data-dir", type=click.Path(), default=None,
               help="Data directory (default: ./.ado-search)")
 @click.option("--dry-run", is_flag=True, help="Preview without creating")
+@click.option("--no-mentions", is_flag=True,
+              help="Leave #ID as plain text (no work item mention or link)")
+@click.option("--strict-mentions", is_flag=True,
+              help="Abort without writing if any #ID names no work item")
 def create(work_item_type, title, description, acceptance_criteria, state, reason,
            area, iteration, assigned_to, tags, priority, story_points, extra_fields,
-           parent, data_dir, dry_run):
-    """Create a new work item in Azure DevOps."""
+           parent, data_dir, dry_run, no_mentions, strict_mentions):
+    """Create a new work item in Azure DevOps.
+
+    #ID in an HTML field (description, acceptance criteria, any HTML --field)
+    becomes a work item mention and adds a Related link to that item, as in
+    the web UI. Write &#35; for a literal #.
+    """
     from ado_search.write_workitems import create_work_item, resolve_fields, resolve_value
 
     description = resolve_value(description)
@@ -585,6 +594,8 @@ def create(work_item_type, title, description, acceptance_criteria, state, reaso
             data_dir=conn.data_path,
             work_item_type=work_item_type, title=title,
             field_values=field_values, parent=parent,
+            resolve_mentions_flag=not no_mentions,
+            strict_mentions=strict_mentions,
             dry_run=dry_run,
         ))
 
@@ -614,10 +625,17 @@ def create(work_item_type, title, description, acceptance_criteria, state, reaso
 @click.option("--data-dir", type=click.Path(), default=None,
               help="Data directory (default: ./.ado-search)")
 @click.option("--dry-run", is_flag=True, help="Preview without updating")
+@click.option("--no-mentions", is_flag=True,
+              help="Leave #ID as plain text (no work item mention or link)")
+@click.option("--strict-mentions", is_flag=True,
+              help="Abort without writing if any #ID names no work item")
 def update(work_item_id, title, state, reason, description, acceptance_criteria, area,
            iteration, assigned_to, tags, priority, story_points, extra_fields,
-           data_dir, dry_run):
-    """Update an existing work item in Azure DevOps."""
+           data_dir, dry_run, no_mentions, strict_mentions):
+    """Update an existing work item in Azure DevOps.
+
+    #ID in an HTML field links as in create.
+    """
     from ado_search.write_workitems import resolve_fields, resolve_value, update_work_item
 
     description = resolve_value(description)
@@ -640,7 +658,10 @@ def update(work_item_id, title, state, reason, description, acceptance_criteria,
             auth_method=conn.auth_method, pat=conn.pat,
             data_dir=conn.data_path,
             work_item_id=work_item_id,
-            field_values=field_values, dry_run=dry_run,
+            field_values=field_values,
+            resolve_mentions_flag=not no_mentions,
+            strict_mentions=strict_mentions,
+            dry_run=dry_run,
         ))
 
         if not dry_run and record:
@@ -659,15 +680,18 @@ def update(work_item_id, title, state, reason, description, acceptance_criteria,
               help="Data directory (default: ./.ado-search)")
 @click.option("--dry-run", is_flag=True, help="Preview without posting")
 @click.option("--no-mentions", is_flag=True,
-              help="Skip @mention resolution (post raw text as-is)")
+              help="Skip @mention and #ID resolution (post raw text as-is)")
 @click.option("--strict-mentions", is_flag=True,
-              help="Abort without posting if any @mention is unresolved or ambiguous")
+              help="Abort without posting if any @mention is unresolved or ambiguous, "
+                   "or any #ID names no work item")
 def add_comment_cmd(work_item_id, text, data_dir, dry_run, no_mentions, strict_mentions):
     """Add a comment to an Azure DevOps work item.
 
     TEXT can be an inline HTML string or @path/to/file.html to read from a file
     (start with @@ to post text that begins with a mention, e.g. "@@Jane Doe, see above").
     @Display Name and @email patterns are auto-resolved to ADO mention links.
+    #ID becomes a work item mention and adds a Related link to that item, as
+    in the web UI. Write &#64; for a literal @ and &#35; for a literal #.
     """
     from ado_search.write_workitems import add_comment, resolve_value
 
@@ -697,9 +721,10 @@ def add_comment_cmd(work_item_id, text, data_dir, dry_run, no_mentions, strict_m
               help="Data directory (default: ./.ado-search)")
 @click.option("--dry-run", is_flag=True, help="Preview without editing")
 @click.option("--no-mentions", is_flag=True,
-              help="Skip @mention resolution (save raw text as-is)")
+              help="Skip @mention and #ID resolution (save raw text as-is)")
 @click.option("--strict-mentions", is_flag=True,
-              help="Abort without editing if any @mention is unresolved or ambiguous")
+              help="Abort without editing if any @mention is unresolved or ambiguous, "
+                   "or any #ID names no work item")
 def edit_comment_cmd(work_item_id, comment_id, text, data_dir, dry_run, no_mentions, strict_mentions):
     """Replace the text of a comment on an Azure DevOps work item.
 

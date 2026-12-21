@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.22.0] - 2026-12-21
+
+### Added
+
+- **`#ID` work item mentions, as in the web UI** -- `add-comment`, `edit-comment`, `create` and `update` turn each `#ID` that names a readable work item into a work item mention anchor (`<a href="{org}/{project}/_workitems/edit/{id}/" data-vss-mention="version:1.0">#{id}</a>`) and, once the write succeeds, add a `Related` link to every mentioned item the work item is not already related to, commented `{you} mentioned work item #ID in #HOST`, never to itself. `create`/`update` resolve them in HTML fields only: description, acceptance criteria, repro steps, system info, history, and any `--field` whose type ADO reports as `html`. A `#ID` that names no work item stays text with a warning; `--strict-mentions` (now also on `create` and `update`) aborts before writing. HTML entities such as `&#35;`, existing anchors, `<code>` and `<pre>` are skipped. `--no-mentions` (now also on `create` and `update`) turns it off. A failed link is reported on stderr and does not undo the write.
+
 ## [1.21.0] - 2026-11-18
 
 ### Added

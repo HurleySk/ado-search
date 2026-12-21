@@ -36,6 +36,7 @@ OP_TEST_POINT_LIST = "test-point-list"
 OP_TEST_RUN_LIST = "test-run-list"
 OP_TEST_RESULT_LIST = "test-result-list"
 OP_ANALYTICS = "analytics"
+OP_FIELD_DEF = "field-def"
 
 PROJECT_LIST_TOP = 1000
 
@@ -275,6 +276,10 @@ OPERATIONS: dict[str, OperationDef] = {
     ),
     # Analytics OData (analytics.dev.azure.com); the caller builds the full URL.
     OP_ANALYTICS: OperationDef(
+        raw_url=True,
+    ),
+    # Work item field definition (_apis/wit/fields/{ref}); the caller builds the full URL.
+    OP_FIELD_DEF: OperationDef(
         raw_url=True,
     ),
 }
